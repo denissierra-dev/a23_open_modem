@@ -1,0 +1,23 @@
+[binaries]
+c = '/home/denissierra/toolchains/aarch64-musl/bin/aarch64-linux-gcc'
+cpp = '/home/denissierra/toolchains/aarch64-musl/bin/aarch64-linux-g++'
+ar = '/home/denissierra/toolchains/aarch64-musl/bin/aarch64-linux-ar'
+strip = '/home/denissierra/toolchains/aarch64-musl/bin/aarch64-linux-strip'
+pkg-config = '/usr/bin/pkg-config'
+glib-mkenums = '/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/bin/glib-mkenums'
+glib-genmarshal = '/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/bin/glib-genmarshal'
+gdbus-codegen = '/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/bin/gdbus-codegen'
+
+[built-in options]
+c_args = ['-I/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/include', '-I/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/data/local/tmp/mm/include']
+c_link_args = ['-L/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/lib', '-L/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/data/local/tmp/mm/lib', '-Wl,-rpath,/data/local/tmp/mm/lib', '-Wl,-rpath-link,/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/lib', '-Wl,-rpath-link,/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/data/local/tmp/mm/lib', '-Wl,--dynamic-linker,/data/local/tmp/mm/lib/ld-musl-aarch64.so.1']
+
+[properties]
+sys_root = '/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot'
+pkg_config_libdir = ['/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/data/local/tmp/mm/lib/pkgconfig', '/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/lib/pkgconfig', '/home/denissierra/.gemini/antigravity/scratch/a23_mm_radio/sysroot/usr/share/pkgconfig']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'

@@ -1,0 +1,16 @@
+build/
+*.o
+*.so
+*.so.*
+*.a
+*.apk
+*.jar
+*.tar.gz
+*.tar.xz
+*.zip
+sysroot/
+stage/
+bundle_mm/
+captures/
+.venv/
+*.log

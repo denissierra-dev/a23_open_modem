@@ -1,0 +1,4 @@
+ACTION!="add|change|move|bind", GOTO="mm_a23_end"
+SUBSYSTEM=="net", KERNEL=="rmnet_ipa0", ENV{ID_MM_DEVICE_PROCESS}="1"
+SUBSYSTEM=="net", KERNEL=="rmnet_ipa0", ENV{ID_MM_CANDIDATE}="1"
+LABEL="mm_a23_end"
