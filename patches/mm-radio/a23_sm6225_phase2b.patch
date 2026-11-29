@@ -32,7 +32,7 @@ index 9844949..73bb104 100644
 +    pub(crate) const FIVE_G_NR: u32 = 1 << 15;
 +}
 diff --git a/src/radio/radio_data.rs b/src/radio/radio_data.rs
-index 84fd68b..79fe3c7 100644
+index 84fd68b..773b3c6 100644
 --- a/src/radio/radio_data.rs
 +++ b/src/radio/radio_data.rs
 @@ -3,25 +3,32 @@
@@ -82,7 +82,7 @@ index 84fd68b..79fe3c7 100644
  }
  
  #[derive(Default)]
-@@ -37,15 +47,114 @@ pub struct RadioData {
+@@ -37,15 +47,133 @@ pub struct RadioData {
      pub shared: Arc<RwLock<RadioDataShared>>,
  }
  
@@ -102,6 +102,11 @@ index 84fd68b..79fe3c7 100644
 +    let bp = BearerProxy::builder(conn).path(path.clone()).ok()?.build().await.ok()?;
 +    let connected = bp.connected().await.unwrap_or(false);
 +    let ifname = bp.interface().await.unwrap_or_default();
++    if connected && !ifname.is_empty() {
++        let _ = std::process::Command::new("/system/bin/ip")
++            .args(["link", "set", &ifname, "up"])
++            .status();
++    }
 +    let ip4 = bp.ip4_config().await.unwrap_or_default();
 +    let ip6 = bp.ip6_config().await.unwrap_or_default();
 +
@@ -163,6 +168,19 @@ index 84fd68b..79fe3c7 100644
 +        _ => PdpProtocolType::IP,
 +    };
 +
++    let mut pcscf_addresses = Vec::new();
++    if !ifname.is_empty() {
++        let pfile = format!("/data/local/tmp/mm/run/pcscf_{}.txt", ifname);
++        if let Ok(content) = std::fs::read_to_string(&pfile) {
++            for line in content.lines() {
++                let s = line.trim();
++                if !s.is_empty() {
++                    pcscf_addresses.push(s.to_string());
++                }
++            }
++        }
++    }
++
 +    Some(SetupDataCallResult {
 +        cause: DataCallFailCause::NONE,
 +        suggestedRetryTime: -1,
@@ -173,6 +191,7 @@ index 84fd68b..79fe3c7 100644
 +        addresses,
 +        dnses,
 +        gateways,
++        pcscf: pcscf_addresses,
 +        mtuV4: mtu_v4,
 +        mtuV6: mtu_v6,
 +        ..Default::default()
@@ -198,7 +217,7 @@ index 84fd68b..79fe3c7 100644
              shared.modem_bound = true;
          }
          Self::notify_framework(shared_in)?;
-@@ -56,6 +165,8 @@ impl RadioDataShared {
+@@ -56,6 +184,8 @@ impl RadioDataShared {
          {
              let mut shared = block_on(shared_in.write());
              shared.modem_proxy = None;
@@ -207,7 +226,7 @@ index 84fd68b..79fe3c7 100644
              shared.modem_bound = false;
          }
          Self::notify_framework(shared_in)?;
-@@ -72,7 +183,7 @@ impl RadioDataShared {
+@@ -72,7 +202,7 @@ impl RadioDataShared {
              return Ok(());
          }
          let ind = shared.indication.as_ref().ok_or(Error::noneopt())?;
@@ -216,7 +235,7 @@ index 84fd68b..79fe3c7 100644
          Ok(())
      }
  }
-@@ -85,12 +196,37 @@ impl IRadioDataAsyncServer for RadioData {
+@@ -85,12 +215,44 @@ impl IRadioDataAsyncServer for RadioData {
      async fn cancelHandover(&self, serial: i32, _call_id: i32) -> binder::Result<()> {
          not_implemented!(&self, serial, cancelHandoverResponse)
      }
@@ -225,13 +244,20 @@ index 84fd68b..79fe3c7 100644
 +    async fn deactivateDataCall(&self, serial: i32, cid: i32, _reason: DRR) -> binder::Result<()> {
 +        entry_check!(&self, serial, deactivateDataCallResponse);
 +        info!("RadioData: deactivateDataCall cid={}", cid);
-+        let (sp, bearer_path) = {
++        let (mp, bearer_path) = {
 +            let mut shared = sharedmut!(&self);
-+            (shared.simple_proxy.clone(), shared.active_bearers.remove(&cid))
++            (shared.modem_proxy.clone(), shared.active_bearers.remove(&cid))
 +        };
-+        if let (Some(sp), Some(path)) = (sp, bearer_path) {
-+            if let Err(e) = sp.disconnect(&path.as_ref()).await {
-+                warn!("RadioData: disconnect failed: {}", e);
++        if let (Some(mp), Some(path)) = (mp, bearer_path) {
++            if let Ok(b) = BearerProxy::builder(mp.connection()).path(path.clone()) {
++                if let Ok(bp) = b.build().await {
++                    if let Err(e) = bp.disconnect().await {
++                        warn!("RadioData: bearer disconnect failed: {}", e);
++                    }
++                }
++            }
++            if let Err(e) = mp.delete_bearer(&path.as_ref()).await {
++                warn!("RadioData: delete_bearer failed: {}", e);
 +            }
 +        }
 +        okay!(&self, serial, deactivateDataCallResponse)
@@ -257,7 +283,7 @@ index 84fd68b..79fe3c7 100644
      }
      async fn getSlicingConfig(&self, serial: i32) -> binder::Result<()> {
          not_implemented!(&self, serial, getSlicingConfigResponse, &Default::default())
-@@ -102,15 +238,16 @@ impl IRadioDataAsyncServer for RadioData {
+@@ -102,15 +264,16 @@ impl IRadioDataAsyncServer for RadioData {
          Ok(())
      }
      async fn setDataAllowed(&self, serial: i32, _allow: bool) -> binder::Result<()> {
@@ -277,7 +303,7 @@ index 84fd68b..79fe3c7 100644
          okay!(&self, serial, setDataProfileResponse)
      }
  
-@@ -126,10 +263,10 @@ impl IRadioDataAsyncServer for RadioData {
+@@ -126,10 +289,10 @@ impl IRadioDataAsyncServer for RadioData {
      async fn setInitialAttachApn(
          &self,
          serial: i32,
@@ -290,7 +316,7 @@ index 84fd68b..79fe3c7 100644
          okay!(&self, serial, setInitialAttachApnResponse)
      }
  
-@@ -137,8 +274,8 @@ impl IRadioDataAsyncServer for RadioData {
+@@ -137,8 +300,8 @@ impl IRadioDataAsyncServer for RadioData {
          &self,
          serial: i32,
          _access_network: AccessNetwork,
@@ -301,22 +327,22 @@ index 84fd68b..79fe3c7 100644
          _reason: DRR,
          _addresses: &[LinkAddress],
          _dnses: &[String],
-@@ -147,7 +284,78 @@ impl IRadioDataAsyncServer for RadioData {
+@@ -147,7 +310,111 @@ impl IRadioDataAsyncServer for RadioData {
          _match_all_rule_allowed: bool,
      ) -> binder::Result<()> {
          entry_check!(&self, serial, setupDataCallResponse, &Default::default());
 -        okay!(&self, serial, setupDataCallResponse, &Default::default())
 +        info!("RadioData: setupDataCall apn='{}'", data_profile_info.apn);
 +
-+        let (sp, conn) = {
++        let (mp, conn) = {
 +            let shared = shared!(&self);
 +            (
-+                shared.simple_proxy.clone(),
++                shared.modem_proxy.clone(),
 +                shared.modem_proxy.as_ref().map(|m| m.connection().clone()),
 +            )
 +        };
 +
-+        let (Some(sp), Some(conn)) = (sp, conn) else {
++        let (Some(mp), Some(conn)) = (mp, conn) else {
 +            return okay!(
 +                &self,
 +                serial,
@@ -332,6 +358,8 @@ index 84fd68b..79fe3c7 100644
 +        let mut props: HashMap<&str, Value<'_>> = HashMap::new();
 +        props.insert("apn", Value::from(data_profile_info.apn.as_str()));
 +        props.insert("allow-roaming", Value::from(roaming_allowed));
++        // MM_BEARER_MULTIPLEX_SUPPORT_REQUIRED = 3 (creates qmapmux0.x over rmnet_ipa0)
++        props.insert("multiplex", Value::from(3u32));
 +        let ip_type: u32 = match data_profile_info.protocol {
 +            PdpProtocolType::IPV6 => 2,
 +            PdpProtocolType::IPV4V6 => 3,
@@ -345,8 +373,34 @@ index 84fd68b..79fe3c7 100644
 +            props.insert("password", Value::from(data_profile_info.password.as_str()));
 +        }
 +
-+        match sp.connect(props).await {
-+            Ok(bearer_path) => {
++        let bearer_path = match mp.create_bearer(props).await {
++            Ok(p) => p,
++            Err(e) => {
++                warn!("RadioData: create_bearer failed: {}", e);
++                return okay!(
++                    &self,
++                    serial,
++                    setupDataCallResponse,
++                    &SetupDataCallResult {
++                        cause: DataCallFailCause::ERROR_UNSPECIFIED,
++                        suggestedRetryTime: 5000,
++                        ..Default::default()
++                    }
++                );
++            }
++        };
++
++        let bp_res = match BearerProxy::builder(&conn).path(bearer_path.clone()) {
++            Ok(b) => b.build().await,
++            Err(e) => Err(e),
++        };
++        let connect_res = match bp_res {
++            Ok(bp) => bp.connect().await,
++            Err(e) => Err(e),
++        };
++
++        match connect_res {
++            Ok(()) => {
 +                let cid = {
 +                    let mut shared = sharedmut!(&self);
 +                    let id = shared.next_cid.max(1);
@@ -362,10 +416,15 @@ index 84fd68b..79fe3c7 100644
 +                        active: 2,
 +                        ..Default::default()
 +                    });
++                info!(
++                    "RadioData: setupDataCall OK cid={} ifname='{}' addrs={:?}",
++                    cid, res.ifname, res.addresses
++                );
 +                okay!(&self, serial, setupDataCallResponse, &res)
 +            }
 +            Err(e) => {
-+                warn!("RadioData: connect failed: {}", e);
++                warn!("RadioData: bearer connect failed: {}", e);
++                let _ = mp.delete_bearer(&bearer_path.as_ref()).await;
 +                okay!(
 +                    &self,
 +                    serial,
@@ -765,6 +824,256 @@ index 954f728..1bf602d 100644
          okay!(&self, serial, getVoiceRegistrationStateResponse, &rs)
      }
  
+diff --git a/src/radio/radio_sim.rs b/src/radio/radio_sim.rs
+index 4401f3a..aecef29 100644
+--- a/src/radio/radio_sim.rs
++++ b/src/radio/radio_sim.rs
+@@ -21,18 +21,210 @@ use android_hardware_radio::aidl::android::hardware::radio::{
+ use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
+     AppStatus::*, CardPowerState::*, CardStatus::*, CarrierRestrictions::*,
+     CdmaSubscriptionSource::*, IRadioSim::*, IRadioSimIndication::*, IRadioSimResponse::*,
+-    IccIo::*, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*, PinState::*,
+-    SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*,
++    IccIo::*, IccIoResult::*, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*,
++    PinState::*, SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*,
+ };
+ 
+ use async_std::{sync::RwLock, task::block_on};
+ use binder::{BinderFeatures, Strong};
+-use log::info;
++use log::{info, warn};
++use std::process::Command;
+ use std::sync::Arc;
+ use zbus::export::async_trait::async_trait;
+ 
+ use super::fake_icc_profile;
+ 
++const QMICLI_BIN: &str = "/data/local/tmp/mm/bin/qmicli";
++
++fn b64_decode(input: &str) -> Vec<u8> {
++    let mut out = Vec::new();
++    let mut buf: u32 = 0;
++    let mut bits: u32 = 0;
++    for b in input.bytes() {
++        let val = match b {
++            b'A'..=b'Z' => b - b'A',
++            b'a'..=b'z' => b - b'a' + 26,
++            b'0'..=b'9' => b - b'0' + 52,
++            b'+' => 62,
++            b'/' => 63,
++            b'=' | b'\r' | b'\n' | b' ' => continue,
++            _ => continue,
++        };
++        buf = (buf << 6) | (val as u32);
++        bits += 6;
++        if bits >= 8 {
++            bits -= 8;
++            out.push(((buf >> bits) & 0xff) as u8);
++        }
++    }
++    out
++}
++
++fn b64_encode(data: &[u8]) -> String {
++    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
++    for chunk in data.chunks(3) {
++        let b0 = chunk[0] as u32;
++        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
++        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
++        let n = (b0 << 16) | (b1 << 8) | b2;
++        out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
++        out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
++        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 0x3f) as usize] as char } else { '=' });
++        out.push(if chunk.len() > 2 { TBL[(n & 0x3f) as usize] as char } else { '=' });
++    }
++    out
++}
++
++fn bytes_to_colon_hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(":")
++}
++
++fn format_aid_colon_hex(aid: &str) -> String {
++    let clean: String = aid.chars().filter(|c| c.is_ascii_hexdigit()).collect();
++    clean
++        .as_bytes()
++        .chunks(2)
++        .filter_map(|c| std::str::from_utf8(c).ok())
++        .collect::<Vec<_>>()
++        .join(":")
++}
++
++fn parse_qmicli_apdu_bytes(out: &str) -> Vec<u8> {
++    let mut bytes = Vec::new();
++    for line in out.lines() {
++        let t = line.trim();
++        if t.contains(':') && t.split(':').all(|tok| tok.len() == 2 && tok.chars().all(|c| c.is_ascii_hexdigit())) {
++            for tok in t.split(':') {
++                if let Ok(b) = u8::from_str_radix(tok, 16) {
++                    bytes.push(b);
++                }
++            }
++        }
++    }
++    bytes
++}
++
++fn discover_usim_aid() -> Option<String> {
++    let out = Command::new(QMICLI_BIN)
++        .args(["-d", "qrtr://0", "-p", "--uim-get-card-status"])
++        .output()
++        .ok()?;
++    let txt = String::from_utf8_lossy(&out.stdout);
++    let mut in_usim = false;
++    for line in txt.lines() {
++        if line.contains("usim (2)") {
++            in_usim = true;
++            continue;
++        }
++        if in_usim && line.contains("AID:") {
++            let aid_part = line.split("AID:").nth(1)?.trim();
++            return Some(aid_part.to_string());
++        }
++    }
++    None
++}
++
++fn qmicli_sim_authenticate(auth_context: i32, auth_data_b64: &str, aid: &str) -> Option<IccIoResult> {
++    let challenge = b64_decode(auth_data_b64);
++    if challenge.is_empty() || challenge.len() > 250 {
++        warn!("RadioSim: invalid auth_data length {}", challenge.len());
++        return None;
++    }
++
++    let aid_hex = if aid.trim().is_empty() {
++        discover_usim_aid()?
++    } else {
++        format_aid_colon_hex(aid)
++    };
++
++    let open_out = Command::new(QMICLI_BIN)
++        .args([
++            "-d",
++            "qrtr://0",
++            "-p",
++            &format!("--uim-open-logical-channel=1,{}", aid_hex),
++            "--client-no-release-cid",
++        ])
++        .output()
++        .ok()?;
++    let open_txt = String::from_utf8_lossy(&open_out.stdout);
++    let ch: u32 = open_txt
++        .lines()
++        .find(|l| l.contains("successfully completed:"))
++        .and_then(|l| l.split(':').last())
++        .and_then(|s| s.trim().parse().ok())?;
++    let cid: String = open_txt
++        .lines()
++        .find(|l| l.contains("CID:"))
++        .and_then(|l| l.split('\'').nth(1))
++        .map(|s| s.to_string())?;
++
++    let cla: u8 = if ch <= 3 { ch as u8 } else { 0x40 | (((ch - 4) as u8) & 0x0f) };
++    let mut apdu = Vec::with_capacity(5 + challenge.len());
++    apdu.push(cla);
++    apdu.push(0x88); // AUTHENTICATE
++    apdu.push(0x00);
++    apdu.push((auth_context & 0xff) as u8);
++    apdu.push(challenge.len() as u8);
++    apdu.extend_from_slice(&challenge);
++
++    let send_out = Command::new(QMICLI_BIN)
++        .args([
++            "-d",
++            "qrtr://0",
++            "-p",
++            &format!("--uim-send-apdu=1,{},{}", ch, bytes_to_colon_hex(&apdu)),
++            &format!("--client-cid={}", cid),
++            "--client-no-release-cid",
++        ])
++        .output()
++        .ok()?;
++    let mut resp = parse_qmicli_apdu_bytes(&String::from_utf8_lossy(&send_out.stdout));
++
++    if resp.len() >= 2 && resp[resp.len() - 2] == 0x61 {
++        let le = resp[resp.len() - 1];
++        let get_resp = [cla, 0xC0, 0x00, 0x00, le];
++        let gr_out = Command::new(QMICLI_BIN)
++            .args([
++                "-d",
++                "qrtr://0",
++                "-p",
++                &format!("--uim-send-apdu=1,{},{}", ch, bytes_to_colon_hex(&get_resp)),
++                &format!("--client-cid={}", cid),
++            ])
++            .output()
++            .ok()?;
++        resp = parse_qmicli_apdu_bytes(&String::from_utf8_lossy(&gr_out.stdout));
++    } else {
++        // Release UIM CID (also closes logical channel)
++        let _ = Command::new(QMICLI_BIN)
++            .args(["-d", "qrtr://0", "-p", "--uim-noop", &format!("--client-cid={}", cid)])
++            .output();
++    }
++
++    if resp.len() < 2 {
++        warn!("RadioSim: AUTHENTICATE short response ({} bytes)", resp.len());
++        return None;
++    }
++    let sw1 = resp[resp.len() - 2] as i32;
++    let sw2 = resp[resp.len() - 1] as i32;
++    let payload = &resp[..resp.len() - 2];
++    info!(
++        "RadioSim: AUTHENTICATE ctx=0x{:02x} sw={:02x}{:02x} payload_len={} first=0x{:02x}",
++        auth_context,
++        sw1,
++        sw2,
++        payload.len(),
++        payload.first().copied().unwrap_or(0)
++    );
++    Some(IccIoResult {
++        sw1,
++        sw2,
++        simResponse: b64_encode(payload),
++    })
++}
++
+ #[derive(Default)]
+ pub struct RadioSimShared {
+     modem_bound: bool,
+@@ -239,11 +431,27 @@ impl IRadioSimAsyncServer for RadioSim {
+     async fn requestIccSimAuthentication(
+         &self,
+         serial: i32,
+-        _auth_context: i32,
+-        _auth_data: &str,
+-        _aid: &str,
++        auth_context: i32,
++        auth_data: &str,
++        aid: &str,
+     ) -> binder::Result<()> {
+-        not_implemented!(&self, serial, requestIccSimAuthenticationResponse, &def())
++        entry_check!(&self, serial, requestIccSimAuthenticationResponse, &def());
++        info!(
++            "RadioSim: requestIccSimAuthentication ctx=0x{:02x} aid='{}' data_len={}",
++            auth_context,
++            aid,
++            auth_data.len()
++        );
++        match qmicli_sim_authenticate(auth_context, auth_data, aid) {
++            Some(res) => okay!(&self, serial, requestIccSimAuthenticationResponse, &res),
++            None => resp_err!(
++                &self,
++                serial,
++                RadioError::INTERNAL_ERR,
++                requestIccSimAuthenticationResponse,
++                &def()
++            ),
++        }
+     }
+     async fn responseAcknowledgement(&self) -> binder::Result<()> {
+         Ok(())
 diff --git a/src/radio/radio_voice.rs b/src/radio/radio_voice.rs
 index 3b93c16..cfb4226 100644
 --- a/src/radio/radio_voice.rs
