@@ -83,7 +83,9 @@ done
 stop ril-daemon 2>/dev/null
 settings put global adb_wifi_enabled 1 2>/dev/null
 
-# Ensure 4G LTE preferred mode once modem is registered
-sleep 10
-"$MM/bin/mmcli" -m any --set-allowed-modes="2g|3g|4g" --set-preferred-mode=4g >> "$LOG" 2>&1
+# Ensure 4G LTE preferred mode once modem is registered (retry while MM probes)
+for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    "$MM/bin/mmcli" -m any --set-allowed-modes="2g|3g|4g" --set-preferred-mode=4g >> "$LOG" 2>&1 && break
+    sleep 2
+done
 echo "Boot completed at $(date)" >> "$LOG"
