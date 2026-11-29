@@ -1,6 +1,6 @@
 id=a23_open_modem
 name=A23 Open Modem (ModemManager + mm-radio)
-version=v0.1-exp
-versionCode=1
+version=v0.2-exp
+versionCode=2
 author=denissierra-dev
-description=Experimental Open-Source ModemManager + libqmi + GloDroid/mm-radio HAL over AF_QIPCRTR (SM-A235M)
+description=Experimental Open-Source ModemManager + libqmi + GloDroid/mm-radio HAL over AF_QIPCRTR (SM-A235M); real network/signal, SIM AKA APDU, data bearer APIs
