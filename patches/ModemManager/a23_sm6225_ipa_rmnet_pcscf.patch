@@ -1,0 +1,172 @@
+diff --git a/src/kerneldevice/mm-kernel-device-generic.c b/src/kerneldevice/mm-kernel-device-generic.c
+index 1ff6357..515de8c 100644
+--- a/src/kerneldevice/mm-kernel-device-generic.c
++++ b/src/kerneldevice/mm-kernel-device-generic.c
+@@ -686,8 +686,14 @@ static const gchar *
+ kernel_device_get_driver (MMKernelDevice *_self)
+ {
+     MMKernelDeviceGeneric *self = MM_KERNEL_DEVICE_GENERIC (_self);
++    const gchar *name;
+ 
+-    return (self->priv->drivers ? self->priv->drivers[0] : NULL);
++    if (self->priv->drivers && self->priv->drivers[0])
++        return self->priv->drivers[0];
++    name = mm_kernel_device_get_name (_self);
++    if (name && g_str_has_prefix (name, "rmnet_"))
++        return "ipa";
++    return NULL;
+ }
+ 
+ static guint16
+diff --git a/src/mm-base-modem.c b/src/mm-base-modem.c
+index 2ff45d4..f5e6615 100644
+--- a/src/mm-base-modem.c
++++ b/src/mm-base-modem.c
+@@ -33,6 +33,9 @@
+ #if defined WITH_QRTR
+ #include "mm-kernel-device-qrtr.h"
+ #endif
++#ifndef WITH_UDEV
++#include "mm-kernel-device-generic.h"
++#endif
+ 
+ #include "mm-log-object.h"
+ #include "mm-port-enums-types.h"
+@@ -733,6 +736,21 @@ mm_base_modem_wait_link_port (MMBaseModem         *self,
+ 
+     key = g_strdup_printf ("%s%s", subsystem, name);
+     port = g_hash_table_lookup (self->priv->link_ports, key);
++#ifndef WITH_UDEV
++    if (!port) {
++        g_autoptr(MMKernelEventProperties) props = mm_kernel_event_properties_new ();
++        g_autoptr(MMKernelDevice) kdev = NULL;
++
++        mm_kernel_event_properties_set_action (props, "add");
++        mm_kernel_event_properties_set_subsystem (props, subsystem);
++        mm_kernel_event_properties_set_name (props, name);
++        kdev = mm_kernel_device_generic_new (props, NULL);
++        if (kdev) {
++            mm_base_modem_grab_link_port (self, kdev, NULL);
++            port = g_hash_table_lookup (self->priv->link_ports, key);
++        }
++    }
++#endif
+     if (port) {
+         mm_obj_dbg (self, "no need to wait for port '%s/%s': already grabbed", subsystem, name);
+         g_task_return_pointer (task, g_object_ref (port), g_object_unref);
+diff --git a/src/mm-bearer-qmi.c b/src/mm-bearer-qmi.c
+index 64d983e..43dc8e0 100644
+--- a/src/mm-bearer-qmi.c
++++ b/src/mm-bearer-qmi.c
+@@ -1086,6 +1086,36 @@ get_current_settings_ready (QmiClientWds *client,
+         }
+ 
+         process_operator_reserved_pco (self, output);
++
++        /* a23_open_modem: export P-CSCF addresses (VoLTE/IMS) for mm-radio */
++        if (ctx->link_name) {
++            GArray *p4 = NULL, *p6 = NULL;
++            GString *out = g_string_new (NULL);
++            guint i;
++
++            if (qmi_message_wds_get_current_settings_output_get_pcscf_server_address_list (output, &p4, NULL) && p4) {
++                for (i = 0; i < p4->len; i++) {
++                    guint32 a = GUINT32_TO_BE (g_array_index (p4, guint32, i));
++                    g_string_append_printf (out, "%u.%u.%u.%u\n", (a >> 24) & 0xff, (a >> 16) & 0xff, (a >> 8) & 0xff, a & 0xff);
++                }
++            }
++            if (qmi_message_wds_get_current_settings_output_get_pcscf_ipv6_server_address_list (output, &p6, NULL) && p6) {
++                for (i = 0; i < p6->len; i++) {
++                    QmiMessageWdsGetCurrentSettingsOutputPcscfIpv6ServerAddressListElement *e = &g_array_index (p6, QmiMessageWdsGetCurrentSettingsOutputPcscfIpv6ServerAddressListElement, i);
++                    g_string_append_printf (out, "%x:%x:%x:%x:%x:%x:%x:%x\n",
++                                            g_array_index (e->address, guint16, 0), g_array_index (e->address, guint16, 1),
++                                            g_array_index (e->address, guint16, 2), g_array_index (e->address, guint16, 3),
++                                            g_array_index (e->address, guint16, 4), g_array_index (e->address, guint16, 5),
++                                            g_array_index (e->address, guint16, 6), g_array_index (e->address, guint16, 7));
++                }
++            }
++            if (out->len) {
++                g_autofree gchar *path = g_strdup_printf ("/data/local/tmp/mm/run/pcscf_%s.txt", ctx->link_name);
++                g_file_set_contents (path, out->str, out->len, NULL);
++                mm_obj_msg (self, "P-CSCF exported to %s", path);
++            }
++            g_string_free (out, TRUE);
++        }
+     }
+ 
+     if (output)
+@@ -1114,7 +1144,8 @@ get_current_settings (GTask *task, QmiClientWds *client)
+                 QMI_WDS_REQUESTED_SETTINGS_GATEWAY_INFO |
+                 QMI_WDS_REQUESTED_SETTINGS_MTU |
+                 QMI_WDS_REQUESTED_SETTINGS_DOMAIN_NAME_LIST |
+-                QMI_WDS_REQUESTED_SETTINGS_IP_FAMILY;
++                QMI_WDS_REQUESTED_SETTINGS_IP_FAMILY |
++                QMI_WDS_REQUESTED_SETTINGS_PCSCF_SERVER_ADDRESS_LIST;
+ 
+     /* Modems like Qualcomm MPL200 and SimTech SIM7100E eventually crash when enabling PCO.
+      * Avoid crashing by skip registering for PCO */
+diff --git a/src/mm-modem-helpers-qmi.c b/src/mm-modem-helpers-qmi.c
+index 9fc10cd..7f54451 100644
+--- a/src/mm-modem-helpers-qmi.c
++++ b/src/mm-modem-helpers-qmi.c
+@@ -2462,7 +2462,7 @@ mm_port_net_driver_to_qmi_endpoint_type (const gchar *net_driver)
+         return QMI_DATA_ENDPOINT_TYPE_HSUSB;
+     if (!g_strcmp0 (net_driver, "mhi_net"))
+         return QMI_DATA_ENDPOINT_TYPE_PCIE;
+-    if (!g_strcmp0 (net_driver, "ipa"))
++    if (!g_strcmp0 (net_driver, "ipa") || !net_driver)
+         return QMI_DATA_ENDPOINT_TYPE_EMBEDDED;
+     if (!g_strcmp0 (net_driver, "bam-dmux"))
+         return QMI_DATA_ENDPOINT_TYPE_BAM_DMUX;
+diff --git a/src/mm-port-qmi.c b/src/mm-port-qmi.c
+index 67eee0e..68f2bfc 100644
+--- a/src/mm-port-qmi.c
++++ b/src/mm-port-qmi.c
+@@ -747,7 +747,8 @@ get_rmnet_device_add_link_flags (MMPortQmi *self)
+     }
+ 
+     if (g_strcmp0 (self->priv->net_driver, "qmi_wwan") == 0 ||
+-        g_strcmp0 (self->priv->net_driver, "mhi_net") == 0) {
++        g_strcmp0 (self->priv->net_driver, "mhi_net") == 0 ||
++        (g_strcmp0 (self->priv->net_driver, "ipa") == 0 && flags == QMI_DEVICE_ADD_LINK_FLAGS_NONE)) {
+         QmiWdaDataAggregationProtocol dap;
+ 
+         dap = mm_port_qmi_get_data_aggregation_protocol (self);
+@@ -1832,12 +1833,18 @@ dpm_open_port (GTask *task)
+     }
+ 
+     if (tx_id == 0 || rx_id == 0) {
+-        mm_obj_warn (self, "Unable to read TX and RX endpoint IDs from sysfs. skipping automatic DPM port opening.");
++        if (self->priv->net_sysfs_path && strstr (self->priv->net_sysfs_path, "rmnet_ipa0")) {
++            tx_id = 1;
++            rx_id = 9;
++            mm_obj_msg (self, "Using SM6225 IPA v4.2 fallback endpoint IDs (TX=%u, RX=%u)", tx_id, rx_id);
++        } else {
++            mm_obj_warn (self, "Unable to read TX and RX endpoint IDs from sysfs. skipping automatic DPM port opening.");
+ 
+-        /* Go on to next step */
+-        ctx->step++;
+-        internal_setup_data_format_context_step (task);
+-        return;
++            /* Go on to next step */
++            ctx->step++;
++            internal_setup_data_format_context_step (task);
++            return;
++        }
+     }
+ 
+     mm_obj_dbg (self, "Opening DPM port with TX ID: %u and RX ID: %u", tx_id, rx_id);
+diff --git a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+index fa19bd4..e9a55f9 100644
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -125,7 +125,8 @@ peek_port_qmi_for_data (MMBroadbandModemQmi  *self,
+     net_port = mm_port_peek_kernel_device (data);
+     net_port_driver = mm_kernel_device_get_driver (net_port);
+ 
+-    if (g_strcmp0 (net_port_driver, "ipa") == 0)
++    if (g_strcmp0 (net_port_driver, "ipa") == 0 ||
++        g_str_has_prefix (mm_port_get_device (data), "rmnet_"))
+         return peek_port_qmi_for_data_ipa (self, data, out_endpoint, error);
+ 
+     if (g_strcmp0 (net_port_driver, "bam-dmux") == 0)

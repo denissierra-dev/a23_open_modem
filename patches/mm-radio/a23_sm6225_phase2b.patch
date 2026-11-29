@@ -509,22 +509,31 @@ index 0937501..6955e56 100644
      async fn getRadioCapability(&self, serial: i32) -> binder::Result<()> {
          entry_check!(&self, serial, getRadioCapabilityResponse, &def());
 diff --git a/src/radio/radio_network.rs b/src/radio/radio_network.rs
-index 954f728..1bf602d 100644
+index 954f728..40b3365 100644
 --- a/src/radio/radio_network.rs
 +++ b/src/radio/radio_network.rs
-@@ -7,6 +7,7 @@
+@@ -7,8 +7,9 @@
  
  use crate::{
      mm_zbus::{
+-        mm_modem_3gpp_proxy::Modem3gppProxy, mm_modem_proxy::ModemProxy,
+-        mm_signal_proxy::SignalProxy,
 +        consts::{mm_modem_3gpp_reg_state, mm_modem_access_tech},
-         mm_modem_3gpp_proxy::Modem3gppProxy, mm_modem_proxy::ModemProxy,
-         mm_signal_proxy::SignalProxy,
++        mm_location_proxy::LocationProxy, mm_modem_3gpp_proxy::Modem3gppProxy,
++        mm_modem_proxy::ModemProxy, mm_signal_proxy::SignalProxy,
      },
-@@ -25,10 +26,11 @@ use android_hardware_radio_network::aidl::android::hardware::radio::network::{
+     utils::{
+         error::Error,
+@@ -23,12 +24,14 @@ use android_hardware_radio::aidl::android::hardware::radio::{
+ };
+ use android_hardware_radio_network::aidl::android::hardware::radio::network::{
      AccessTechnologySpecificInfo::*, CdmaRoamingType::*, CellConnectionStatus::*, CellIdentity::*,
-     CellIdentityLte::*, CellInfo::*, CellInfoLte::*,
-     CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::Lte, EutranBands::*,
+-    CellIdentityLte::*, CellInfo::*, CellInfoLte::*,
+-    CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::Lte, EutranBands::*,
 -    EutranRegistrationInfo::*, IRadioNetwork::*, IRadioNetworkIndication::*,
++    CellIdentityGsm::*, CellIdentityLte::*, CellIdentityWcdma::*, CellInfo::*, CellInfoGsm::*,
++    CellInfoLte::*, CellInfoWcdma::*,
++    CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::{Gsm, Lte, Wcdma}, EutranBands::*,
 +    EutranRegistrationInfo::*, GsmSignalStrength::*, IRadioNetwork::*, IRadioNetworkIndication::*,
      IRadioNetworkResponse::*, LteSignalStrength::*, LteVopsInfo::*, NetworkScanRequest::*,
      NrDualConnectivityState::*, OperatorInfo::*, RadioAccessSpecifier::*, RadioBandMode::*,
@@ -533,7 +542,21 @@ index 954f728..1bf602d 100644
  };
  
  use async_std::{
-@@ -78,38 +80,70 @@ impl RadioNetworkShared {
+@@ -50,6 +53,7 @@ pub struct RadioNetworkShared {
+     modem_proxy: Option<ModemProxy<'static>>,
+     modem_3gpp_proxy: Option<Modem3gppProxy<'static>>,
+     signal_proxy: Option<SignalProxy<'static>>,
++    location_proxy: Option<LocationProxy<'static>>,
+ 
+     signal_strength: SignalStrength,
+     usage_setting: UsageSetting,
+@@ -75,41 +79,76 @@ impl RadioNetworkShared {
+                 Some(block_on(Modem3gppProxy::builder(conn).path(modem_path.clone())?.build())?);
+             shared.signal_proxy =
+                 Some(block_on(SignalProxy::builder(conn).path(modem_path)?.build())?);
++            shared.location_proxy = Some(block_on(
++                LocationProxy::builder(conn).path(modem_proxy.path().to_string())?.build(),
++            )?);
  
              shared.modem_bound = true;
          }
@@ -621,10 +644,121 @@ index 954f728..1bf602d 100644
                          },
                          complete => break,
                      };
-@@ -163,6 +197,114 @@ fn get_fake_cell_identity_lte() -> CellIdentityLte {
+@@ -127,6 +166,7 @@ impl RadioNetworkShared {
+         shared.modem_proxy = None;
+         shared.modem_3gpp_proxy = None;
+         shared.signal_proxy = None;
++        shared.location_proxy = None;
+         Ok(())
+     }
+ 
+@@ -141,24 +181,194 @@ impl RadioNetworkShared {
      }
  }
  
+-fn get_fake_cell_identity_lte() -> CellIdentityLte {
+-    let bands = vec![EutranBands::BAND_30];
+-
+-    CellIdentityLte {
+-        mcc: "255".to_string(),
+-        mnc: "01".to_string(),
+-        ci: 36079393,
+-        pci: -1,
+-        tac: 8796,
+-        earfcn: -1,
+-        operatorNames: OperatorInfo {
+-            alphaLong: "MM-MODEM".to_string(),
+-            alphaShort: "MM-MM".to_string(),
+-            operatorNumeric: "25501".to_string(),
+-            status: STATUS_CURRENT,
++#[derive(Default, Clone)]
++struct ServingCellLocation {
++    mcc: String,
++    mnc: String,
++    lac: i32,
++    ci: i32,
++    tac: i32,
++}
++
++fn parse_location_number(value: &str) -> i32 {
++    i32::from_str_radix(value.trim(), 16).unwrap_or(i32::MAX)
++}
++
++async fn fetch_3gpp_location(shared: &RadioNetworkShared) -> Option<ServingCellLocation> {
++    let proxy = shared.location_proxy.as_ref()?;
++    let map = proxy.get_location().await.ok()?;
++    // MM_MODEM_LOCATION_SOURCE_3GPP_LAC_CI == 1
++    let value = map.get(&1u32)?;
++    let text = String::try_from(value.clone()).ok()?;
++    let fields: Vec<&str> = text.split(',').collect();
++    if fields.len() < 5 {
++        return None;
++    }
++    Some(ServingCellLocation {
++        mcc: fields[0].to_string(),
++        mnc: fields[1].to_string(),
++        lac: parse_location_number(fields[2]),
++        ci: parse_location_number(fields[3]),
++        tac: parse_location_number(fields[4]),
++    })
++}
++
++fn cell_identity_for(
++    rat: RadioTechnology,
++    loc: &ServingCellLocation,
++    op_name: &str,
++    op_code: &str,
++) -> CellIdentity {
++    let operator_names = OperatorInfo {
++        alphaLong: op_name.to_string(),
++        alphaShort: op_name.to_string(),
++        operatorNumeric: op_code.to_string(),
++        status: STATUS_CURRENT,
++    };
++
++    match rat {
++        RadioTechnology::LTE | RadioTechnology::NR => CellIdentity::Lte(CellIdentityLte {
++            mcc: loc.mcc.clone(),
++            mnc: loc.mnc.clone(),
++            ci: loc.ci,
++            pci: i32::MAX,
++            tac: loc.tac,
++            earfcn: i32::MAX,
++            operatorNames: operator_names,
++            bandwidth: i32::MAX,
++            bands: vec![],
++            ..Default::default()
++        }),
++        RadioTechnology::HSPAP
++        | RadioTechnology::HSPA
++        | RadioTechnology::HSDPA
++        | RadioTechnology::HSUPA
++        | RadioTechnology::UMTS => CellIdentity::Wcdma(CellIdentityWcdma {
++            mcc: loc.mcc.clone(),
++            mnc: loc.mnc.clone(),
++            lac: loc.lac,
++            cid: loc.ci,
++            psc: i32::MAX,
++            uarfcn: i32::MAX,
++            operatorNames: operator_names,
++            ..Default::default()
++        }),
++        RadioTechnology::EDGE | RadioTechnology::GPRS | RadioTechnology::GSM => {
++            CellIdentity::Gsm(CellIdentityGsm {
++                mcc: loc.mcc.clone(),
++                mnc: loc.mnc.clone(),
++                lac: loc.lac,
++                cid: loc.ci,
++                arfcn: i32::MAX,
++                bsic: -1,
++                operatorNames: operator_names,
++                ..Default::default()
++            })
++        }
++        _ => CellIdentity::Noinit(true),
++    }
++}
++
 +fn map_mm_rat(tech: u32) -> RadioTechnology {
 +    if (tech & mm_modem_access_tech::FIVE_G_NR) != 0 {
 +        RadioTechnology::NR
@@ -686,27 +820,24 @@ index 954f728..1bf602d 100644
 +        }
 +    }
 +
-+    let (mcc, mnc) = if op_code.len() >= 5 {
++    let location = fetch_3gpp_location(shared).await;
++    if let Some(loc) = location.as_ref() {
++        info!(
++            "3GPP location: mcc={} mnc={} lac={:X} ci={:X} tac={:X}",
++            loc.mcc, loc.mnc, loc.lac, loc.ci, loc.tac
++        );
++    }
++    let (mcc, mnc) = if let Some(loc) = location.as_ref() {
++        (loc.mcc.clone(), loc.mnc.clone())
++    } else if op_code.len() >= 5 {
 +        (op_code[..3].to_string(), op_code[3..].to_string())
 +    } else {
 +        (String::new(), String::new())
 +    };
-+    let ci_lte = CellIdentityLte {
-+        mcc,
-+        mnc,
-+        ci: i32::MAX,
-+        pci: i32::MAX,
-+        tac: i32::MAX,
-+        earfcn: i32::MAX,
-+        operatorNames: OperatorInfo {
-+            alphaLong: op_name.clone(),
-+            alphaShort: op_name,
-+            operatorNumeric: op_code.clone(),
-+            status: STATUS_CURRENT,
-+        },
-+        bandwidth: i32::MAX,
-+        bands: vec![],
-+        ..Default::default()
++    let registered_plmn = if mcc.is_empty() {
++        op_code.clone()
++    } else {
++        format!("{mcc}{mnc}")
 +    };
 +
 +    let registered = reg_state == RegState::REG_HOME || reg_state == RegState::REG_ROAMING;
@@ -722,21 +853,18 @@ index 954f728..1bf602d 100644
 +    RegStateResult {
 +        regState: reg_state,
 +        rat,
-+        registeredPlmn: op_code,
-+        cellIdentity: if registered {
-+            CellIdentity::Lte(ci_lte)
-+        } else {
-+            CellIdentity::Noinit(true)
-+        },
++        registeredPlmn: registered_plmn,
++        cellIdentity: match (&location, registered) {
++            (Some(loc), true) => cell_identity_for(rat.clone(), loc, &op_name, &op_code),
++            _ => CellIdentity::Noinit(true),
+         },
+-        bandwidth: 15000,
+-        bands,
 +        accessTechnologySpecificInfo: access_info,
-+        ..Default::default()
-+    }
-+}
-+
- #[async_trait]
- impl IRadioNetworkAsyncServer for RadioNetwork {
-     async fn getAllowedNetworkTypesBitmap(&self, serial: i32) -> binder::Result<()> {
-@@ -179,8 +321,11 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
+         ..Default::default()
+     }
+ }
+@@ -179,8 +389,11 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
  
      async fn getBarringInfo(&self, serial: i32) -> binder::Result<()> {
          entry_check!(&self, serial, getBarringInfoResponse, &def(), &[]);
@@ -750,7 +878,7 @@ index 954f728..1bf602d 100644
      }
  
      async fn getCdmaRoamingPreference(&self, serial: i32) -> binder::Result<()> {
-@@ -191,21 +336,30 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
+@@ -191,21 +404,48 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
          entry_check!(&self, serial, getCellInfoListResponse, def());
          let cil = {
              let shared = shared!(&self);
@@ -763,17 +891,35 @@ index 954f728..1bf602d 100644
 -                }),
 -            }]
 +            let rs = build_real_reg_state(&shared).await;
-+            if let CellIdentity::Lte(ci_lte) = rs.cellIdentity {
-+                vec![CellInfo {
++            let lte_signal = shared.signal_strength.lte.clone();
++            let wcdma_signal = shared.signal_strength.wcdma.clone();
++            let gsm_signal = shared.signal_strength.gsm.clone();
++            match rs.cellIdentity {
++                CellIdentity::Lte(ci_lte) => vec![CellInfo {
 +                    registered: true,
 +                    connectionStatus: CellConnectionStatus::PRIMARY_SERVING,
 +                    ratSpecificInfo: Lte(CellInfoLte {
 +                        cellIdentityLte: ci_lte,
-+                        signalStrengthLte: shared.signal_strength.lte.clone(),
++                        signalStrengthLte: lte_signal,
 +                    }),
-+                }]
-+            } else {
-+                vec![]
++                }],
++                CellIdentity::Wcdma(ci_wcdma) => vec![CellInfo {
++                    registered: true,
++                    connectionStatus: CellConnectionStatus::PRIMARY_SERVING,
++                    ratSpecificInfo: Wcdma(CellInfoWcdma {
++                        cellIdentityWcdma: ci_wcdma,
++                        signalStrengthWcdma: wcdma_signal,
++                    }),
++                }],
++                CellIdentity::Gsm(ci_gsm) => vec![CellInfo {
++                    registered: true,
++                    connectionStatus: CellConnectionStatus::PRIMARY_SERVING,
++                    ratSpecificInfo: Gsm(CellInfoGsm {
++                        cellIdentityGsm: ci_gsm,
++                        signalStrengthGsm: gsm_signal,
++                    }),
++                }],
++                _ => vec![],
 +            }
          };
          okay!(&self, serial, getCellInfoListResponse, &cil)
@@ -790,7 +936,7 @@ index 954f728..1bf602d 100644
      }
  
      async fn getImsRegistrationState(&self, serial: i32) -> binder::Result<()> {
-@@ -249,25 +403,19 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
+@@ -249,25 +489,19 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
  
      async fn getVoiceRadioTechnology(&self, serial: i32) -> binder::Result<()> {
          entry_check!(&self, serial, getVoiceRadioTechnologyResponse, def());
@@ -825,10 +971,10 @@ index 954f728..1bf602d 100644
      }
  
 diff --git a/src/radio/radio_sim.rs b/src/radio/radio_sim.rs
-index 4401f3a..aecef29 100644
+index 4401f3a..ceea0a5 100644
 --- a/src/radio/radio_sim.rs
 +++ b/src/radio/radio_sim.rs
-@@ -21,18 +21,210 @@ use android_hardware_radio::aidl::android::hardware::radio::{
+@@ -21,18 +21,291 @@ use android_hardware_radio::aidl::android::hardware::radio::{
  use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
      AppStatus::*, CardPowerState::*, CardStatus::*, CarrierRestrictions::*,
      CdmaSubscriptionSource::*, IRadioSim::*, IRadioSimIndication::*, IRadioSimResponse::*,
@@ -917,6 +1063,87 @@ index 4401f3a..aecef29 100644
 +        }
 +    }
 +    bytes
++}
++
++fn parse_qmicli_sw(line_prefix: &str, out: &str) -> Option<i32> {
++    for line in out.lines() {
++        if line.contains(line_prefix) {
++            let value = line.split(':').nth(1)?.trim().trim_matches('\'');
++            let value = value.trim_start_matches("0x").trim_start_matches("0X");
++            if let Ok(v) = i32::from_str_radix(value, 16) {
++                return Some(v);
++            }
++        }
++    }
++    None
++}
++
++fn icc_path_to_qmicli(path: &str, file_id: i32) -> Option<String> {
++    let mut ids: Vec<String> = Vec::new();
++    if path.contains('/') {
++        for part in path.split('/') {
++            let clean = part.trim().trim_start_matches("0x").trim_start_matches("0X");
++            if clean.is_empty() {
++                continue;
++            }
++            if clean.len() != 4 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
++                return None;
++            }
++            ids.push(format!("0x{}", clean.to_ascii_uppercase()));
++        }
++    } else {
++        let compact: String = path
++            .chars()
++            .filter(|c| c.is_ascii_hexdigit())
++            .collect();
++        if compact.len() % 4 != 0 {
++            return None;
++        }
++        for chunk in compact.as_bytes().chunks(4) {
++            let part = std::str::from_utf8(chunk).ok()?;
++            ids.push(format!("0x{}", part.to_ascii_uppercase()));
++        }
++    }
++    if (1..=0xFFFF).contains(&file_id) {
++        let fid = format!("0x{file_id:04X}");
++        if ids.last().map(|s| s.to_ascii_uppercase()) != Some(fid.clone()) {
++            ids.push(fid);
++        }
++    }
++    if ids.is_empty() {
++        None
++    } else {
++        Some(ids.join(","))
++    }
++}
++
++fn hex_string(data: &[u8]) -> String {
++    data.iter().map(|b| format!("{b:02X}")).collect()
++}
++
++fn qmicli_read_transparent(
++    file_id: i32,
++    path: &str,
++    p1: i32,
++    p2: i32,
++    p3: i32,
++) -> Option<IccIoResult> {
++    let file_path = icc_path_to_qmicli(path, file_id)?;
++    let out = Command::new(QMICLI_BIN)
++        .args(["-d", "qrtr://0", "--uim-read-transparent", &file_path])
++        .output()
++        .ok()?;
++    let text = String::from_utf8_lossy(&out.stdout);
++    let sw1 = parse_qmicli_sw("SW1", &text).unwrap_or(0x6F);
++    let sw2 = parse_qmicli_sw("SW2", &text).unwrap_or(0x00);
++    if sw1 != 0x90 {
++        return Some(IccIoResult { sw1, sw2, simResponse: String::new() });
++    }
++    let data = parse_qmicli_apdu_bytes(&text);
++    let offset = (((p1 as u32 & 0xFF) << 8) | (p2 as u32 & 0xFF)) as usize;
++    let length = if p3 > 0 { p3 as usize } else { data.len() };
++    let slice = data.iter().skip(offset).take(length).copied().collect::<Vec<u8>>();
++    Some(IccIoResult { sw1, sw2, simResponse: hex_string(&slice) })
 +}
 +
 +fn discover_usim_aid() -> Option<String> {
@@ -1042,7 +1269,34 @@ index 4401f3a..aecef29 100644
  #[derive(Default)]
  pub struct RadioSimShared {
      modem_bound: bool,
-@@ -239,11 +431,27 @@ impl IRadioSimAsyncServer for RadioSim {
+@@ -209,6 +482,26 @@ impl IRadioSimAsyncServer for RadioSim {
+ 
+     async fn iccIoForApp(&self, serial: i32, icc_io: &IccIo) -> binder::Result<()> {
+         entry_check!(&self, serial, iccIoForAppResponse, &def());
++        // 0xB0 = READ BINARY; some Android 16 GSI builds use 0xC0 with a
++        // fileId/path to request the same transparent read through SIM_IO.
++        if icc_io.command == 0xB0
++            || (icc_io.command == 0xC0 && (icc_io.fileId != 0 || !icc_io.path.is_empty()))
++        {
++            if let Some(icc_resp) =
++                qmicli_read_transparent(icc_io.fileId, &icc_io.path, icc_io.p1, icc_io.p2, icc_io.p3)
++            {
++                if icc_resp.sw1 != 0x90 {
++                    warn!("ICC READ BINARY {:04X} failed: sw={:02X}{:02X}", icc_io.fileId, icc_resp.sw1, icc_resp.sw2);
++                }
++                return okay!(&self, serial, iccIoForAppResponse, &icc_resp);
++            }
++        }
++        // SELECT / GET RESPONSE without a file reference are virtualized.
++        if icc_io.command == 0xA4 || icc_io.command == 0xC0 {
++            let icc_resp = IccIoResult { sw1: 0x90, sw2: 0x00, simResponse: String::new() };
++            return okay!(&self, serial, iccIoForAppResponse, &icc_resp);
++        }
++        // Keep the fake profile only for records not yet bridged; unsupported writes report an error.
+         let icc_resp = fake_icc_profile::get_default_sim_io(icc_io);
+         info!("ICC Response: {:?}", icc_resp);
+         okay!(&self, serial, iccIoForAppResponse, &icc_resp)
+@@ -239,11 +532,27 @@ impl IRadioSimAsyncServer for RadioSim {
      async fn requestIccSimAuthentication(
          &self,
          serial: i32,

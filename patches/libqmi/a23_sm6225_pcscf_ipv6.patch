@@ -1,0 +1,63 @@
+diff --git a/data/qmi-service-wds.json b/data/qmi-service-wds.json
+index b81f69c..854b5b5 100644
+--- a/data/qmi-service-wds.json
++++ b/data/qmi-service-wds.json
+@@ -1937,6 +1937,19 @@
+                       "format"    : "guint16",
+                       "public-format" : "QmiWdsExtendedTechnologyPreference",
+                       "prerequisites" : [ { "common-ref" : "Success" } ] },
++                    { "name"               : "PCSCF IPv6 Server Address List",
++                      "id"                 : "0x2E",
++                      "type"               : "TLV",
++                      "since"              : "1.38",
++                      "format"             : "array",
++                      "size-prefix-format" : "guint8",
++                      "array-element"      : { "name"     : "Element",
++                                               "format"   : "struct",
++                                               "contents" : [ { "name"          : "Address",
++                                                                "format"        : "array",
++                                                                "fixed-size"    : "8",
++                                                                "array-element" : { "format": "guint16", "endian": "network" } } ] },
++                      "prerequisites"      : [ { "common-ref" : "Success" } ] },
+                     { "name"      : "Operator Reserved PCO",
+                       "id"        : "0x2F",
+                       "type"      : "TLV",
+diff --git a/src/qmicli/qmicli-wds.c b/src/qmicli/qmicli-wds.c
+index ac01502..2e39d34 100644
+--- a/src/qmicli/qmicli-wds.c
++++ b/src/qmicli/qmicli-wds.c
+@@ -1396,6 +1396,8 @@ typedef struct {
+     gboolean              pdp_type_set;
+     QmiWdsApnTypeMask     apn_type;
+     gboolean              apn_type_set;
++    gboolean              pcscf_pco;
++    gboolean              pcscf_pco_set;
+     gchar                *apn;
+     gchar                *username;
+     gchar                *password;
+@@ -1503,6 +1505,15 @@ create_modify_profile_properties_handle (const gchar  *key,
+         return TRUE;
+     }
+ 
++    if (g_ascii_strcasecmp (key, "pcscf-pco") == 0 && !props->pcscf_pco_set) {
++        if (!qmicli_read_yes_no_from_string (value, &(props->pcscf_pco))) {
++            g_set_error (error, QMI_CORE_ERROR, QMI_CORE_ERROR_FAILED, "unknown 'pcscf-pco' value '%s'", value);
++            return FALSE;
++        }
++        props->pcscf_pco_set = TRUE;
++        return TRUE;
++    }
++
+     if (g_ascii_strcasecmp (key, "no-roaming") == 0 && !props->no_roaming_set) {
+         if (!qmicli_read_yes_no_from_string (value, &(props->no_roaming))) {
+             g_set_error (error,
+@@ -1640,6 +1651,9 @@ create_profile_input_create (const gchar                      *str,
+     if (props.no_roaming_set)
+         qmi_message_wds_create_profile_input_set_roaming_disallowed_flag (*input, props.no_roaming, NULL);
+ 
++    if (props.pcscf_pco_set)
++        qmi_message_wds_create_profile_input_set_pcscf_address_using_pco (*input, props.pcscf_pco, NULL);
++
+     if (props.disabled_set)
+         qmi_message_wds_create_profile_input_set_apn_disabled_flag (*input, props.disabled, NULL);
+ 
