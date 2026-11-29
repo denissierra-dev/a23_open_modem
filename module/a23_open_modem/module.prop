@@ -1,0 +1,6 @@
+id=a23_open_modem
+name=A23 Open Modem (ModemManager + mm-radio)
+version=v0.1-exp
+versionCode=1
+author=denissierra-dev
+description=Experimental Open-Source ModemManager + libqmi + GloDroid/mm-radio HAL over AF_QIPCRTR (SM-A235M)

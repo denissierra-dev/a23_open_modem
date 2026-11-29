@@ -1,0 +1,785 @@
+diff --git a/src/mm_zbus/consts.rs b/src/mm_zbus/consts.rs
+index 9844949..73bb104 100644
+--- a/src/mm_zbus/consts.rs
++++ b/src/mm_zbus/consts.rs
+@@ -60,3 +60,28 @@ pub(crate) mod mm_sms_state {
+     pub(crate) const SENDING: u32 = 4;
+     pub(crate) const SENT: u32 = 5;
+ }
++
++// MMModem3gppRegistrationState
++pub(crate) mod mm_modem_3gpp_reg_state {
++    pub(crate) const IDLE: u32 = 0;
++    pub(crate) const HOME: u32 = 1;
++    pub(crate) const SEARCHING: u32 = 2;
++    pub(crate) const DENIED: u32 = 3;
++    pub(crate) const UNKNOWN: u32 = 4;
++    pub(crate) const ROAMING: u32 = 5;
++    pub(crate) const EMERGENCY_ONLY: u32 = 8;
++}
++
++// MMModemAccessTechnology bitmask
++pub(crate) mod mm_modem_access_tech {
++    pub(crate) const GSM: u32 = 1 << 1;
++    pub(crate) const GPRS: u32 = 1 << 3;
++    pub(crate) const EDGE: u32 = 1 << 4;
++    pub(crate) const UMTS: u32 = 1 << 5;
++    pub(crate) const HSDPA: u32 = 1 << 6;
++    pub(crate) const HSUPA: u32 = 1 << 7;
++    pub(crate) const HSPA: u32 = 1 << 8;
++    pub(crate) const HSPA_PLUS: u32 = 1 << 9;
++    pub(crate) const LTE: u32 = 1 << 14;
++    pub(crate) const FIVE_G_NR: u32 = 1 << 15;
++}
+diff --git a/src/radio/radio_data.rs b/src/radio/radio_data.rs
+index 84fd68b..79fe3c7 100644
+--- a/src/radio/radio_data.rs
++++ b/src/radio/radio_data.rs
+@@ -3,25 +3,32 @@
+  *
+  * SPDX-License-Identifier: GPL-3.0-only
+  * Copyright (C) 2023 The GloDroid Project
++ * Adapted for SM-A235M (a23_open_modem)
+  */
+ 
+-use crate::mm_zbus::mm_modem_proxy::ModemProxy;
++use crate::mm_zbus::{
++    mm_bearer_proxy::BearerProxy, mm_modem_proxy::ModemProxy, mm_simple_proxy::SimpleProxy,
++};
+ use crate::utils::error::Error;
+ use crate::utils::iradio::{
+     declare_async_iradio, entry_check, not_implemented, okay, shared, sharedmut,
+ };
+ use android_hardware_radio::aidl::android::hardware::radio::AccessNetwork::AccessNetwork;
++use android_hardware_radio::aidl::android::hardware::radio::RadioIndicationType::RadioIndicationType;
+ use android_hardware_radio_data::aidl::android::hardware::radio::data::DataRequestReason::DataRequestReason as DRR;
+ use android_hardware_radio_data::aidl::android::hardware::radio::data::{
+-    DataProfileInfo::*, DataThrottlingAction::*, IRadioData::*, IRadioDataIndication::*,
+-    IRadioDataResponse::*, KeepaliveRequest::*, LinkAddress::*, SliceInfo::*,
++    DataCallFailCause::*, DataProfileInfo::*, DataThrottlingAction::*, IRadioData::*,
++    IRadioDataIndication::*, IRadioDataResponse::*, KeepaliveRequest::*, LinkAddress::*,
++    PdpProtocolType::*, SetupDataCallResult::*, SliceInfo::*,
+ };
+ use async_std::sync::RwLock;
+ use async_std::task::block_on;
+ use binder::{BinderFeatures, Strong};
+-use log::info;
++use log::{info, warn};
++use std::collections::HashMap;
+ use std::sync::Arc;
+ use zbus::export::async_trait::async_trait;
++use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+ 
+ #[derive(Default)]
+ pub struct RadioDataShared {
+@@ -30,6 +37,9 @@ pub struct RadioDataShared {
+     indication: Option<binder::Strong<dyn IRadioDataIndication>>,
+ 
+     modem_proxy: Option<ModemProxy<'static>>,
++    simple_proxy: Option<SimpleProxy<'static>>,
++    active_bearers: HashMap<i32, OwnedObjectPath>,
++    next_cid: i32,
+ }
+ 
+ #[derive(Default)]
+@@ -37,15 +47,114 @@ pub struct RadioData {
+     pub shared: Arc<RwLock<RadioDataShared>>,
+ }
+ 
++fn map_str(m: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
++    m.get(key).and_then(|v| String::try_from(v.clone()).ok())
++}
++
++fn map_u32(m: &HashMap<String, OwnedValue>, key: &str) -> Option<u32> {
++    m.get(key).and_then(|v| u32::try_from(v.clone()).ok())
++}
++
++async fn bearer_to_data_call(
++    conn: &zbus::Connection,
++    cid: i32,
++    path: &OwnedObjectPath,
++) -> Option<SetupDataCallResult> {
++    let bp = BearerProxy::builder(conn).path(path.clone()).ok()?.build().await.ok()?;
++    let connected = bp.connected().await.unwrap_or(false);
++    let ifname = bp.interface().await.unwrap_or_default();
++    let ip4 = bp.ip4_config().await.unwrap_or_default();
++    let ip6 = bp.ip6_config().await.unwrap_or_default();
++
++    let mut addresses = Vec::new();
++    let mut dnses = Vec::new();
++    let mut gateways = Vec::new();
++    let mut mtu_v4 = 1300;
++    let mut mtu_v6 = 1280;
++    let mut has_v4 = false;
++    let mut has_v6 = false;
++
++    if let Some(addr) = map_str(&ip4, "address") {
++        let pfx = map_u32(&ip4, "prefix").unwrap_or(32);
++        addresses.push(LinkAddress {
++            address: format!("{addr}/{pfx}"),
++            addressProperties: 0,
++            deprecationTime: -1,
++            expirationTime: -1,
++        });
++        has_v4 = true;
++    }
++    if let Some(gw) = map_str(&ip4, "gateway") {
++        gateways.push(gw);
++    }
++    for k in ["dns1", "dns2", "dns3"] {
++        if let Some(d) = map_str(&ip4, k) {
++            dnses.push(d);
++        }
++    }
++    if let Some(m) = map_u32(&ip4, "mtu") {
++        mtu_v4 = m as i32;
++    }
++
++    if let Some(addr) = map_str(&ip6, "address") {
++        let pfx = map_u32(&ip6, "prefix").unwrap_or(64);
++        addresses.push(LinkAddress {
++            address: format!("{addr}/{pfx}"),
++            addressProperties: 0,
++            deprecationTime: -1,
++            expirationTime: -1,
++        });
++        has_v6 = true;
++    }
++    if let Some(gw) = map_str(&ip6, "gateway") {
++        gateways.push(gw);
++    }
++    for k in ["dns1", "dns2", "dns3"] {
++        if let Some(d) = map_str(&ip6, k) {
++            dnses.push(d);
++        }
++    }
++    if let Some(m) = map_u32(&ip6, "mtu") {
++        mtu_v6 = m as i32;
++    }
++
++    let r#type = match (has_v4, has_v6) {
++        (true, true) => PdpProtocolType::IPV4V6,
++        (false, true) => PdpProtocolType::IPV6,
++        _ => PdpProtocolType::IP,
++    };
++
++    Some(SetupDataCallResult {
++        cause: DataCallFailCause::NONE,
++        suggestedRetryTime: -1,
++        cid,
++        active: if connected { 2 } else { 0 },
++        r#type,
++        ifname,
++        addresses,
++        dnses,
++        gateways,
++        mtuV4: mtu_v4,
++        mtuV6: mtu_v6,
++        ..Default::default()
++    })
++}
++
+ impl RadioDataShared {
+     pub(crate) fn bind(
+         shared_in: &Arc<RwLock<RadioDataShared>>,
+         modem_proxy: &ModemProxy<'static>,
+     ) -> Result<(), Error> {
+-        /* Setup shared structure */
+         {
+             let mut shared = block_on(shared_in.write());
++            let conn = modem_proxy.connection();
++            let path = modem_proxy.path().to_string();
+             shared.modem_proxy = Some(modem_proxy.clone());
++            shared.simple_proxy =
++                Some(block_on(SimpleProxy::builder(conn).path(path)?.build())?);
++            if shared.next_cid == 0 {
++                shared.next_cid = 1;
++            }
+             shared.modem_bound = true;
+         }
+         Self::notify_framework(shared_in)?;
+@@ -56,6 +165,8 @@ impl RadioDataShared {
+         {
+             let mut shared = block_on(shared_in.write());
+             shared.modem_proxy = None;
++            shared.simple_proxy = None;
++            shared.active_bearers.clear();
+             shared.modem_bound = false;
+         }
+         Self::notify_framework(shared_in)?;
+@@ -72,7 +183,7 @@ impl RadioDataShared {
+             return Ok(());
+         }
+         let ind = shared.indication.as_ref().ok_or(Error::noneopt())?;
+-        ind.dataCallListChanged(Default::default(), Default::default())?;
++        ind.dataCallListChanged(RadioIndicationType::UNSOLICITED, &[])?;
+         Ok(())
+     }
+ }
+@@ -85,12 +196,37 @@ impl IRadioDataAsyncServer for RadioData {
+     async fn cancelHandover(&self, serial: i32, _call_id: i32) -> binder::Result<()> {
+         not_implemented!(&self, serial, cancelHandoverResponse)
+     }
+-    async fn deactivateDataCall(&self, serial: i32, _cid: i32, _reason: DRR) -> binder::Result<()> {
+-        not_implemented!(&self, serial, deactivateDataCallResponse)
++    async fn deactivateDataCall(&self, serial: i32, cid: i32, _reason: DRR) -> binder::Result<()> {
++        entry_check!(&self, serial, deactivateDataCallResponse);
++        info!("RadioData: deactivateDataCall cid={}", cid);
++        let (sp, bearer_path) = {
++            let mut shared = sharedmut!(&self);
++            (shared.simple_proxy.clone(), shared.active_bearers.remove(&cid))
++        };
++        if let (Some(sp), Some(path)) = (sp, bearer_path) {
++            if let Err(e) = sp.disconnect(&path.as_ref()).await {
++                warn!("RadioData: disconnect failed: {}", e);
++            }
++        }
++        okay!(&self, serial, deactivateDataCallResponse)
+     }
+     async fn getDataCallList(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getDataCallListResponse, &[]);
+-        okay!(&self, serial, getDataCallListResponse, &[])
++        let (conn, bearers): (Option<zbus::Connection>, Vec<(i32, OwnedObjectPath)>) = {
++            let shared = shared!(&self);
++            let conn = shared.modem_proxy.as_ref().map(|m| m.connection().clone());
++            let list = shared.active_bearers.iter().map(|(k, v)| (*k, v.clone())).collect();
++            (conn, list)
++        };
++        let mut results = Vec::new();
++        if let Some(conn) = conn {
++            for (cid, path) in bearers {
++                if let Some(dc) = bearer_to_data_call(&conn, cid, &path).await {
++                    results.push(dc);
++                }
++            }
++        }
++        okay!(&self, serial, getDataCallListResponse, &results)
+     }
+     async fn getSlicingConfig(&self, serial: i32) -> binder::Result<()> {
+         not_implemented!(&self, serial, getSlicingConfigResponse, &Default::default())
+@@ -102,15 +238,16 @@ impl IRadioDataAsyncServer for RadioData {
+         Ok(())
+     }
+     async fn setDataAllowed(&self, serial: i32, _allow: bool) -> binder::Result<()> {
+-        not_implemented!(&self, serial, setDataAllowedResponse)
++        entry_check!(&self, serial, setDataAllowedResponse);
++        okay!(&self, serial, setDataAllowedResponse)
+     }
+     async fn setDataProfile(
+         &self,
+         serial: i32,
+-        _profiles: &[DataProfileInfo],
++        profiles: &[DataProfileInfo],
+     ) -> binder::Result<()> {
+         entry_check!(&self, serial, setDataProfileResponse);
+-        info!("setDataProfile: {:?}", _profiles);
++        info!("setDataProfile: {} profile(s)", profiles.len());
+         okay!(&self, serial, setDataProfileResponse)
+     }
+ 
+@@ -126,10 +263,10 @@ impl IRadioDataAsyncServer for RadioData {
+     async fn setInitialAttachApn(
+         &self,
+         serial: i32,
+-        _data_profile_info: Option<&DataProfileInfo>,
++        data_profile_info: Option<&DataProfileInfo>,
+     ) -> binder::Result<()> {
+         entry_check!(&self, serial, setInitialAttachApnResponse);
+-        info!("setInitialAttachApn: {:?}", _data_profile_info);
++        info!("setInitialAttachApn: {:?}", data_profile_info.map(|p| &p.apn));
+         okay!(&self, serial, setInitialAttachApnResponse)
+     }
+ 
+@@ -137,8 +274,8 @@ impl IRadioDataAsyncServer for RadioData {
+         &self,
+         serial: i32,
+         _access_network: AccessNetwork,
+-        _data_profile_info: &DataProfileInfo,
+-        _roaming_allowed: bool,
++        data_profile_info: &DataProfileInfo,
++        roaming_allowed: bool,
+         _reason: DRR,
+         _addresses: &[LinkAddress],
+         _dnses: &[String],
+@@ -147,7 +284,78 @@ impl IRadioDataAsyncServer for RadioData {
+         _match_all_rule_allowed: bool,
+     ) -> binder::Result<()> {
+         entry_check!(&self, serial, setupDataCallResponse, &Default::default());
+-        okay!(&self, serial, setupDataCallResponse, &Default::default())
++        info!("RadioData: setupDataCall apn='{}'", data_profile_info.apn);
++
++        let (sp, conn) = {
++            let shared = shared!(&self);
++            (
++                shared.simple_proxy.clone(),
++                shared.modem_proxy.as_ref().map(|m| m.connection().clone()),
++            )
++        };
++
++        let (Some(sp), Some(conn)) = (sp, conn) else {
++            return okay!(
++                &self,
++                serial,
++                setupDataCallResponse,
++                &SetupDataCallResult {
++                    cause: DataCallFailCause::ERROR_UNSPECIFIED,
++                    suggestedRetryTime: 5000,
++                    ..Default::default()
++                }
++            );
++        };
++
++        let mut props: HashMap<&str, Value<'_>> = HashMap::new();
++        props.insert("apn", Value::from(data_profile_info.apn.as_str()));
++        props.insert("allow-roaming", Value::from(roaming_allowed));
++        let ip_type: u32 = match data_profile_info.protocol {
++            PdpProtocolType::IPV6 => 2,
++            PdpProtocolType::IPV4V6 => 3,
++            _ => 1,
++        };
++        props.insert("ip-type", Value::from(ip_type));
++        if !data_profile_info.user.is_empty() {
++            props.insert("user", Value::from(data_profile_info.user.as_str()));
++        }
++        if !data_profile_info.password.is_empty() {
++            props.insert("password", Value::from(data_profile_info.password.as_str()));
++        }
++
++        match sp.connect(props).await {
++            Ok(bearer_path) => {
++                let cid = {
++                    let mut shared = sharedmut!(&self);
++                    let id = shared.next_cid.max(1);
++                    shared.next_cid = id + 1;
++                    shared.active_bearers.insert(id, bearer_path.clone());
++                    id
++                };
++                let res = bearer_to_data_call(&conn, cid, &bearer_path)
++                    .await
++                    .unwrap_or_else(|| SetupDataCallResult {
++                        cause: DataCallFailCause::NONE,
++                        cid,
++                        active: 2,
++                        ..Default::default()
++                    });
++                okay!(&self, serial, setupDataCallResponse, &res)
++            }
++            Err(e) => {
++                warn!("RadioData: connect failed: {}", e);
++                okay!(
++                    &self,
++                    serial,
++                    setupDataCallResponse,
++                    &SetupDataCallResult {
++                        cause: DataCallFailCause::ERROR_UNSPECIFIED,
++                        suggestedRetryTime: 5000,
++                        ..Default::default()
++                    }
++                )
++            }
++        }
+     }
+ 
+     async fn startHandover(&self, serial: i32, _call_id: i32) -> binder::Result<()> {
+diff --git a/src/radio/radio_modem.rs b/src/radio/radio_modem.rs
+index 0937501..6955e56 100644
+--- a/src/radio/radio_modem.rs
++++ b/src/radio/radio_modem.rs
+@@ -111,7 +111,7 @@ impl RadioModemShared {
+         }
+         let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
+         let state = self.modem_proxy.as_ref().ok_or(Error::noneopt())?.state().await?;
+-        let enabled = state == mm_modem_state::ENABLED || state == mm_modem_state::REGISTERED;
++        let enabled = state >= mm_modem_state::ENABLED;
+         ind.radioStateChanged(
+             RadioIndicationType::UNSOLICITED,
+             if enabled { RadioState::ON } else { RadioState::OFF },
+@@ -138,20 +138,23 @@ impl IRadioModemAsyncServer for RadioModem {
+     }
+     async fn getBasebandVersion(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getBasebandVersionResponse, "");
+-        okay!(&self, serial, getBasebandVersionResponse, "10000")
++        let rev: Result<String, Error> = try {
++            let shared = shared!(&self);
++            let mp = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?;
++            mp.revision().await?
++        };
++        let rev = rev.unwrap_or_else(|_| "MPSS".to_string());
++        okay!(&self, serial, getBasebandVersionResponse, rev.as_str())
+     }
+     async fn getDeviceIdentity(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
+         let imei: Result<String, Error> = try {
+             let shared = shared!(&self);
+-            if shared.sim_proxy.is_none() {
+-                return okay!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
+-            }
+-            let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
+-            sim_proxy.sim_identifier().await?
++            let mp = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?;
++            mp.equipment_identifier().await?
+         };
+         let imei = imei?;
+-        okay!(&self, serial, getDeviceIdentityResponse, imei.as_str(), "00", "00", "00")
++        okay!(&self, serial, getDeviceIdentityResponse, imei.as_str(), "01", "", "")
+     }
+ 
+     async fn getHardwareConfig(&self, serial: i32) -> binder::Result<()> {
+@@ -162,11 +165,11 @@ impl IRadioModemAsyncServer for RadioModem {
+                 uuid: "MODEM-UUID".to_string(),
+                 state: STATE_ENABLED,
+                 modem: vec![HardwareConfigModem {
+-                    maxDataCalls: 0,
++                    maxDataCalls: 4,
+                     maxStandby: 1,
+                     maxVoiceCalls: 1,
+                     rilModel: 0,
+-                    rat: RadioTechnology(1 << 14), /* LTE bit */
++                    rat: RadioTechnology((1 << 14) | (1 << 3) | (1 << 16)), /* LTE | UMTS | GSM */
+                 }],
+                 ..Default::default()
+             },
+@@ -186,7 +189,8 @@ impl IRadioModemAsyncServer for RadioModem {
+     }
+     async fn getModemStackStatus(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getModemStackStatusResponse, def());
+-        okay!(&self, serial, getModemStackStatusResponse, false)
++        let bound = shared!(&self).modem_bound;
++        okay!(&self, serial, getModemStackStatusResponse, bound)
+     }
+     async fn getRadioCapability(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getRadioCapabilityResponse, &def());
+diff --git a/src/radio/radio_network.rs b/src/radio/radio_network.rs
+index 954f728..1bf602d 100644
+--- a/src/radio/radio_network.rs
++++ b/src/radio/radio_network.rs
+@@ -7,6 +7,7 @@
+ 
+ use crate::{
+     mm_zbus::{
++        consts::{mm_modem_3gpp_reg_state, mm_modem_access_tech},
+         mm_modem_3gpp_proxy::Modem3gppProxy, mm_modem_proxy::ModemProxy,
+         mm_signal_proxy::SignalProxy,
+     },
+@@ -25,10 +26,11 @@ use android_hardware_radio_network::aidl::android::hardware::radio::network::{
+     AccessTechnologySpecificInfo::*, CdmaRoamingType::*, CellConnectionStatus::*, CellIdentity::*,
+     CellIdentityLte::*, CellInfo::*, CellInfoLte::*,
+     CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::Lte, EutranBands::*,
+-    EutranRegistrationInfo::*, IRadioNetwork::*, IRadioNetworkIndication::*,
++    EutranRegistrationInfo::*, GsmSignalStrength::*, IRadioNetwork::*, IRadioNetworkIndication::*,
+     IRadioNetworkResponse::*, LteSignalStrength::*, LteVopsInfo::*, NetworkScanRequest::*,
+     NrDualConnectivityState::*, OperatorInfo::*, RadioAccessSpecifier::*, RadioBandMode::*,
+     RegState::*, RegStateResult::*, SignalStrength::*, SignalThresholdInfo::*, UsageSetting::*,
++    WcdmaSignalStrength::*,
+ };
+ 
+ use async_std::{
+@@ -78,38 +80,70 @@ impl RadioNetworkShared {
+ 
+             shared.modem_bound = true;
+         }
+-        /* Subscribe RSSI events */
++        /* Subscribe RSSI events (LTE + UMTS + GSM) */
+         let shared_cl = shared_in.clone();
+         spawn(async move {
+             let result: Result<(), Error> = try {
+                 let sp =
+                     shared_cl.read().await.signal_proxy.as_ref().ok_or(Error::noneopt())?.clone();
++                let _ = sp.setup(5).await;
+                 let mut lte_prop = sp.receive_lte_changed().await;
++                let mut umts_prop = sp.receive_umts_changed().await;
++                let mut gsm_prop = sp.receive_gsm_changed().await;
+                 loop {
+                     select! {
+                         e = lte_prop.next().fuse() => {
+                             let state = e.ok_or(Error::noneopt())?.get().await?;
+-                            info!("Signal LTE: {:?}", state);
+                             let mut shared = shared_cl.write().await;
+-                            let res: Option<()> = try {
+-                                let rssi:f64 = state.get("rssi")?.try_into().ok()?;
+-                                let rsrq:f64 = state.get("rsrq")?.try_into().ok()?;
+-                                let rsrp:f64 = state.get("rsrp")?.try_into().ok()?;
+-                                let snr:f64 = state.get("snr")?.try_into().ok()?;
++                            let rssi: Option<f64> = state.get("rssi").and_then(|v| v.try_into().ok());
++                            let rsrp: Option<f64> = state.get("rsrp").and_then(|v| v.try_into().ok());
++                            let rsrq: Option<f64> = state.get("rsrq").and_then(|v| v.try_into().ok());
++                            let snr: Option<f64> = state.get("snr").and_then(|v| v.try_into().ok());
++                            if let Some(rsrp_v) = rsrp {
+                                 shared.signal_strength.lte = LteSignalStrength {
+-                                    signalStrength: ((rssi + 111f64) / 2f64) as i32,
+-                                    rsrq: -rsrq as i32,
+-                                    rsrp: rsrp as i32,
+-                                    rssnr: snr as i32,
++                                    signalStrength: rssi.map(|r| ((r + 113.0) / 2.0).clamp(0.0, 31.0) as i32).unwrap_or(99),
++                                    rsrp: (-rsrp_v).clamp(44.0, 140.0) as i32,
++                                    rsrq: rsrq.map(|q| (-q).clamp(3.0, 20.0) as i32).unwrap_or(i32::MAX),
++                                    rssnr: snr.map(|s| (s * 10.0).clamp(-200.0, 300.0) as i32).unwrap_or(i32::MAX),
+                                     ..Default::default()
+                                 };
+-                            };
+-                            if res.is_none() {
+-                                continue;
++                                info!("Signal LTE: {:?}", shared.signal_strength.lte);
++                                drop(shared);
++                                Self::notify_frontend(&shared_cl).await?;
++                            }
++                        },
++                        e = umts_prop.next().fuse() => {
++                            let state = e.ok_or(Error::noneopt())?.get().await?;
++                            let mut shared = shared_cl.write().await;
++                            let rssi: Option<f64> = state.get("rssi").and_then(|v| v.try_into().ok());
++                            let rscp: Option<f64> = state.get("rscp").and_then(|v| v.try_into().ok());
++                            let ecio: Option<f64> = state.get("ecio").and_then(|v| v.try_into().ok());
++                            if let Some(r_dbm) = rscp.or(rssi) {
++                                shared.signal_strength.wcdma = WcdmaSignalStrength {
++                                    signalStrength: ((r_dbm + 113.0) / 2.0).clamp(0.0, 31.0) as i32,
++                                    bitErrorRate: 99,
++                                    rscp: (r_dbm + 120.0).clamp(0.0, 96.0) as i32,
++                                    ecno: ecio.map(|e| ((e + 24.0) * 2.0).clamp(0.0, 49.0) as i32).unwrap_or(i32::MAX),
++                                };
++                                info!("Signal UMTS: {:?}", shared.signal_strength.wcdma);
++                                drop(shared);
++                                Self::notify_frontend(&shared_cl).await?;
++                            }
++                        },
++                        e = gsm_prop.next().fuse() => {
++                            let state = e.ok_or(Error::noneopt())?.get().await?;
++                            let mut shared = shared_cl.write().await;
++                            let rssi: Option<f64> = state.get("rssi").and_then(|v| v.try_into().ok());
++                            if let Some(r_dbm) = rssi {
++                                shared.signal_strength.gsm = GsmSignalStrength {
++                                    signalStrength: ((r_dbm + 113.0) / 2.0).clamp(0.0, 31.0) as i32,
++                                    bitErrorRate: 99,
++                                    timingAdvance: i32::MAX,
++                                };
++                                info!("Signal GSM: {:?}", shared.signal_strength.gsm);
++                                drop(shared);
++                                Self::notify_frontend(&shared_cl).await?;
+                             }
+-                            info!("Signal LTE reported: {:?}", shared.signal_strength.lte);
+-                            drop(shared);
+-                            Self::notify_frontend(&shared_cl).await?;
+                         },
+                         complete => break,
+                     };
+@@ -163,6 +197,114 @@ fn get_fake_cell_identity_lte() -> CellIdentityLte {
+     }
+ }
+ 
++fn map_mm_rat(tech: u32) -> RadioTechnology {
++    if (tech & mm_modem_access_tech::FIVE_G_NR) != 0 {
++        RadioTechnology::NR
++    } else if (tech & mm_modem_access_tech::LTE) != 0 {
++        RadioTechnology::LTE
++    } else if (tech & mm_modem_access_tech::HSPA_PLUS) != 0 {
++        RadioTechnology::HSPAP
++    } else if (tech & mm_modem_access_tech::HSPA) != 0 {
++        RadioTechnology::HSPA
++    } else if (tech & mm_modem_access_tech::HSDPA) != 0 {
++        RadioTechnology::HSDPA
++    } else if (tech & mm_modem_access_tech::HSUPA) != 0 {
++        RadioTechnology::HSUPA
++    } else if (tech & mm_modem_access_tech::UMTS) != 0 {
++        RadioTechnology::UMTS
++    } else if (tech & mm_modem_access_tech::EDGE) != 0 {
++        RadioTechnology::EDGE
++    } else if (tech & mm_modem_access_tech::GPRS) != 0 {
++        RadioTechnology::GPRS
++    } else if (tech & mm_modem_access_tech::GSM) != 0 {
++        RadioTechnology::GSM
++    } else {
++        RadioTechnology::UNKNOWN
++    }
++}
++
++fn map_mm_reg_state(st: u32) -> RegState {
++    match st {
++        mm_modem_3gpp_reg_state::HOME => RegState::REG_HOME,
++        mm_modem_3gpp_reg_state::ROAMING => RegState::REG_ROAMING,
++        mm_modem_3gpp_reg_state::SEARCHING => RegState::NOT_REG_MT_SEARCHING_OP,
++        mm_modem_3gpp_reg_state::DENIED => RegState::REG_DENIED,
++        mm_modem_3gpp_reg_state::EMERGENCY_ONLY => RegState::NOT_REG_MT_NOT_SEARCHING_OP_EM,
++        mm_modem_3gpp_reg_state::IDLE => RegState::NOT_REG_MT_NOT_SEARCHING_OP,
++        _ => RegState::UNKNOWN,
++    }
++}
++
++async fn build_real_reg_state(shared: &RadioNetworkShared) -> RegStateResult {
++    let mut op_code = String::new();
++    let mut op_name = String::new();
++    let mut reg_state = RegState::NOT_REG_MT_NOT_SEARCHING_OP;
++    let mut rat = RadioTechnology::UNKNOWN;
++
++    if let Some(m3gpp) = shared.modem_3gpp_proxy.as_ref() {
++        if let Ok(st) = m3gpp.registration_state().await {
++            reg_state = map_mm_reg_state(st);
++        }
++        if let Ok(code) = m3gpp.operator_code().await {
++            op_code = code;
++        }
++        if let Ok(name) = m3gpp.operator_name().await {
++            op_name = name;
++        }
++    }
++    if let Some(mp) = shared.modem_proxy.as_ref() {
++        if let Ok(tech) = mp.access_technologies().await {
++            rat = map_mm_rat(tech);
++        }
++    }
++
++    let (mcc, mnc) = if op_code.len() >= 5 {
++        (op_code[..3].to_string(), op_code[3..].to_string())
++    } else {
++        (String::new(), String::new())
++    };
++    let ci_lte = CellIdentityLte {
++        mcc,
++        mnc,
++        ci: i32::MAX,
++        pci: i32::MAX,
++        tac: i32::MAX,
++        earfcn: i32::MAX,
++        operatorNames: OperatorInfo {
++            alphaLong: op_name.clone(),
++            alphaShort: op_name,
++            operatorNumeric: op_code.clone(),
++            status: STATUS_CURRENT,
++        },
++        bandwidth: i32::MAX,
++        bands: vec![],
++        ..Default::default()
++    };
++
++    let registered = reg_state == RegState::REG_HOME || reg_state == RegState::REG_ROAMING;
++    let access_info = if rat == RadioTechnology::LTE && registered {
++        AccessTechnologySpecificInfo::EutranInfo(EutranRegistrationInfo {
++            lteVopsInfo: LteVopsInfo { isVopsSupported: false, isEmcBearerSupported: false },
++            ..Default::default()
++        })
++    } else {
++        AccessTechnologySpecificInfo::Noinit(true)
++    };
++
++    RegStateResult {
++        regState: reg_state,
++        rat,
++        registeredPlmn: op_code,
++        cellIdentity: if registered {
++            CellIdentity::Lte(ci_lte)
++        } else {
++            CellIdentity::Noinit(true)
++        },
++        accessTechnologySpecificInfo: access_info,
++        ..Default::default()
++    }
++}
++
+ #[async_trait]
+ impl IRadioNetworkAsyncServer for RadioNetwork {
+     async fn getAllowedNetworkTypesBitmap(&self, serial: i32) -> binder::Result<()> {
+@@ -179,8 +321,11 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
+ 
+     async fn getBarringInfo(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getBarringInfoResponse, &def(), &[]);
+-        let ci = CellIdentity::Lte(get_fake_cell_identity_lte());
+-        okay!(&self, serial, getBarringInfoResponse, &ci, &[def()])
++        let rs = {
++            let shared = shared!(&self);
++            build_real_reg_state(&shared).await
++        };
++        okay!(&self, serial, getBarringInfoResponse, &rs.cellIdentity, &[])
+     }
+ 
+     async fn getCdmaRoamingPreference(&self, serial: i32) -> binder::Result<()> {
+@@ -191,21 +336,30 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
+         entry_check!(&self, serial, getCellInfoListResponse, def());
+         let cil = {
+             let shared = shared!(&self);
+-            [CellInfo {
+-                registered: true,
+-                connectionStatus: CellConnectionStatus::PRIMARY_SERVING,
+-                ratSpecificInfo: Lte(CellInfoLte {
+-                    cellIdentityLte: get_fake_cell_identity_lte(),
+-                    signalStrengthLte: shared.signal_strength.lte.clone(),
+-                }),
+-            }]
++            let rs = build_real_reg_state(&shared).await;
++            if let CellIdentity::Lte(ci_lte) = rs.cellIdentity {
++                vec![CellInfo {
++                    registered: true,
++                    connectionStatus: CellConnectionStatus::PRIMARY_SERVING,
++                    ratSpecificInfo: Lte(CellInfoLte {
++                        cellIdentityLte: ci_lte,
++                        signalStrengthLte: shared.signal_strength.lte.clone(),
++                    }),
++                }]
++            } else {
++                vec![]
++            }
+         };
+         okay!(&self, serial, getCellInfoListResponse, &cil)
+     }
+ 
+     async fn getDataRegistrationState(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getDataRegistrationStateResponse, &def());
+-        okay!(&self, serial, getDataRegistrationStateResponse, &def())
++        let rs = {
++            let shared = shared!(&self);
++            build_real_reg_state(&shared).await
++        };
++        okay!(&self, serial, getDataRegistrationStateResponse, &rs)
+     }
+ 
+     async fn getImsRegistrationState(&self, serial: i32) -> binder::Result<()> {
+@@ -249,25 +403,19 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
+ 
+     async fn getVoiceRadioTechnology(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getVoiceRadioTechnologyResponse, def());
+-        okay!(&self, serial, getVoiceRadioTechnologyResponse, RadioTechnology::LTE)
++        let rs = {
++            let shared = shared!(&self);
++            build_real_reg_state(&shared).await
++        };
++        okay!(&self, serial, getVoiceRadioTechnologyResponse, rs.rat)
+     }
+ 
+     async fn getVoiceRegistrationState(&self, serial: i32) -> binder::Result<()> {
+         entry_check!(&self, serial, getVoiceRegistrationStateResponse, &def());
+-        let rs = RegStateResult {
+-            regState: RegState::REG_HOME,
+-            rat: RadioTechnology::LTE,
+-            registeredPlmn: "25501".to_string(),
+-            cellIdentity: CellIdentity::Lte(get_fake_cell_identity_lte()),
+-            accessTechnologySpecificInfo: AccessTechnologySpecificInfo::EutranInfo(
+-                EutranRegistrationInfo {
+-                    lteVopsInfo: LteVopsInfo { isVopsSupported: true, isEmcBearerSupported: true },
+-                    ..Default::default()
+-                },
+-            ),
+-            ..Default::default()
++        let rs = {
++            let shared = shared!(&self);
++            build_real_reg_state(&shared).await
+         };
+-
+         okay!(&self, serial, getVoiceRegistrationStateResponse, &rs)
+     }
+ 
+diff --git a/src/radio/radio_voice.rs b/src/radio/radio_voice.rs
+index 3b93c16..cfb4226 100644
+--- a/src/radio/radio_voice.rs
++++ b/src/radio/radio_voice.rs
+@@ -446,11 +446,11 @@ impl IRadioVoiceAsyncServer for RadioVoice {
+         /* "Send UDUB (user determined user busy) to ringing or waiting call answer)" */
+         let result: Result<(), Error> = try {
+             let shared = shared!(&self);
+-            let call = shared.find_call(VoiceCall::STATE_INCOMING).await;
++            let call = shared.find_call(mm_call_state::RINGING_IN).await;
+             if let Some(call) = call {
+                 call.proxy.hangup().await?;
+             }
+-            let call = shared.find_call(VoiceCall::STATE_WAITING).await;
++            let call = shared.find_call(mm_call_state::WAITING).await;
+             if let Some(call) = call {
+                 call.proxy.hangup().await?;
+             }
