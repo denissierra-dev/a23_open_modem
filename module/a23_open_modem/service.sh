@@ -2,8 +2,18 @@
 MODDIR=${0%/*}
 MM=/data/local/tmp/mm
 LOG="$MODDIR/logs/boot.log"
+CMD_LOG=/data/local/tmp/a23_open_modem_cmd.log
 mkdir -p "$MODDIR/logs" "$MODDIR/mm/run" "$MODDIR/mm/logs"
 : > "$LOG"
+
+# Binder shell commands pass their output FD to Android services. A descriptor
+# opened under /data/adb cannot be transferred to com.android.phone here.
+run_android_cmd() {
+    /system/bin/cmd "$@" </dev/null > "$CMD_LOG" 2>&1
+    RESULT=$?
+    cat "$CMD_LOG" >> "$LOG"
+    return "$RESULT"
+}
 
 echo "Starting a23_open_modem at $(date)" >> "$LOG"
 
@@ -21,6 +31,11 @@ chmod 0755 "$MM/bin/qmicli" "$MM/bin/mmcli" "$MM/bin/dbus-daemon" \
 
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$MM/run/system_bus_socket"
 rm -f "$MM/run/system_bus_socket"
+
+# IMS/VoLTE: operator P-CSCF fallback for networks that do not deliver it in
+# WDS_GET_CURRENT_SETTINGS. This is plain operator configuration, not a blob.
+mkdir -p "$MM/run"
+cp -f "$MODDIR/config/pcscf.txt" "$MM/run/pcscf_fallback.txt" 2>/dev/null
 
 # Wait for QRTR / modem
 sleep 5
@@ -88,4 +103,58 @@ for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     "$MM/bin/mmcli" -m any --set-allowed-modes="2g|3g|4g" --set-preferred-mode=4g >> "$LOG" 2>&1 && break
     sleep 2
 done
+
+# FLOSS IMS (phhusson/ims): select the open IMS service for com.android.phone.
+# The APK lives in system/priv-app/PhhIms; the overlay just points
+# config_ims_mmtel_package at me.phh.ims. Restart phone only when it was not
+# already selected, so cold boots stay quiet.
+setprop persist.sys.phh.ims.floss true
+# Allow the IMS app UID to use NET_CAPABILITY_IMS (restricted network) and to
+# bind sockets to the IMS PDN. This is the AOSP debug setting used by MTS.
+IMS_UID=$(cmd package list packages -U me.phh.ims 2>/dev/null | sed -n 's/.*uid:\([0-9]*\).*/\1/p')
+[ -n "$IMS_UID" ] && settings put global uids_allowed_on_restricted_networks "$IMS_UID"
+if ! cmd overlay list 2>/dev/null | grep -q "\[x\].*me.phh.treble.overlay.flossims_telephony"; then
+    run_android_cmd overlay enable --user 0 me.phh.treble.overlay.flossims_telephony
+    echo "FLOSS IMS overlay enabled at $(date)" >> "$LOG"
+    sleep 1
+    kill -9 $(pidof com.android.phone) 2>/dev/null
+fi
+
+# Conservative AOSP carrier defaults disable VoLTE for most MVNO/MNOs. Enable
+# voice/video IMS for the inserted SIM on its actual slot (detected below).
+# com.android.phone may still be restarting right after boot_completed, so
+# retry until the phone service answers.
+READY=1
+for key in carrier_volte_available_bool carrier_volte_provisioned_bool carrier_vt_available_bool; do
+    KEY_READY=0
+    for try in $(seq 1 30); do
+        # The active phone slot may change while subscriptions are initialized.
+        SLOT=$(dumpsys isub 2>/dev/null | sed -n 's/.*Logical SIM slot \([0-9]\): subId=[1-9][0-9]*/\1/p' | head -n 1)
+        if [ -n "$SLOT" ]; then
+            VALUE=$(/system/bin/cmd phone cc get-value -s "$SLOT" "$key" </dev/null 2>/dev/null)
+            if echo "$VALUE" | grep -qE "^[[:space:]]*$key[[:space:]]+BOOLEAN[[:space:]]+true"; then
+                KEY_READY=1
+                break
+            fi
+            if echo "$VALUE" | grep -qE "^[[:space:]]*$key[[:space:]]+BOOLEAN[[:space:]]+false"; then
+                echo "Carrier IMS setting $key on slot $SLOT, attempt $try at $(date)" >> "$LOG"
+                run_android_cmd phone cc set-value -s "$SLOT" -p "$key" true
+            fi
+        fi
+        sleep 5
+    done
+    if [ "$KEY_READY" != 1 ]; then
+        READY=0
+        echo "Carrier IMS $key not verified at $(date)" >> "$LOG"
+    fi
+done
+if [ "$READY" = 1 ]; then
+    SLOT=$(dumpsys isub 2>/dev/null | sed -n 's/.*Logical SIM slot \([0-9]\): subId=[1-9][0-9]*/\1/p' | head -n 1)
+    OSLOT=0
+    [ "$SLOT" = 0 ] && OSLOT=1
+    run_android_cmd phone ims disable -s "$OSLOT"
+    run_android_cmd phone ims enable -s "$SLOT"
+    echo "Carrier IMS config verified on slot $SLOT at $(date)" >> "$LOG"
+fi
+
 echo "Boot completed at $(date)" >> "$LOG"

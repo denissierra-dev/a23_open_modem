@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <!-- Privileged permissions required by the open Source IMS service. -->
+    <privapp-permissions package="me.phh.ims">
+        <permission name="android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS" />
+        <permission name="android.permission.MANAGE_IPSEC_TUNNELS" />
+        <permission name="android.permission.MODIFY_PHONE_STATE" />
+        <permission name="android.permission.NETWORK_SETTINGS" />
+    </privapp-permissions>
+</permissions>
